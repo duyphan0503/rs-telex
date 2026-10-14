@@ -2,7 +2,7 @@
 /// Valid initial consonant clusters:
 /// b, c, ch, d, đ, g, gh, gi, h, k, kh, l, m, n, ng, ngh, nh, p, ph, qu, r, s, t, th, tr, v, x
 pub fn is_valid_vietnamese_initial_cluster(prefix: &str) -> bool {
-    let lower = prefix.to_ascii_lowercase();
+    let lower = prefix.to_lowercase();
     let chars: Vec<char> = lower.chars().collect();
     if chars.is_empty() {
         return true;
@@ -19,6 +19,7 @@ pub fn is_valid_vietnamese_initial_cluster(prefix: &str) -> bool {
         'b' | 'c'
             | 'd'
             | 'đ'
+            | 'Đ'
             | 'g'
             | 'h'
             | 'k'
@@ -56,10 +57,73 @@ pub fn is_valid_vietnamese_initial_cluster(prefix: &str) -> bool {
     false
 }
 
+/// Extracts the contiguous vowel cluster from a word (e.g. "loi" -> "oi", "khuyen" -> "uye", "nguoi" -> "uoi", "lio" -> "io")
+pub fn extract_vowel_cluster(word: &str) -> String {
+    let chars: Vec<char> = word.chars().collect();
+    let lower: String = word.to_lowercase();
+
+    // Strip initial 'qu' or 'gi' semivowels
+    let start_idx = if (lower.starts_with("qu") && chars.len() >= 2)
+        || (lower.starts_with("gi")
+            && chars.len() > 2
+            && (chars[1] == 'i' || chars[1] == 'I')
+            && crate::unicode::is_vietnamese_vowel(chars[2]))
+    {
+        2
+    } else {
+        0
+    };
+
+    let mut vowels = String::new();
+    let mut in_vowel = false;
+    for &c in &chars[start_idx..] {
+        if crate::unicode::is_vietnamese_vowel(c) {
+            in_vowel = true;
+            vowels.push(c);
+        } else if in_vowel {
+            break;
+        }
+    }
+    vowels
+}
+
+/// Checks if a vowel cluster is a valid Vietnamese diphthong or triphthong.
+pub fn is_valid_vietnamese_vowel_cluster(vowels: &str) -> bool {
+    let lower: String = vowels
+        .chars()
+        .flat_map(|c| crate::unicode::remove_tone(c).to_lowercase())
+        .collect();
+
+    if lower.chars().count() <= 1 {
+        return true;
+    }
+
+    matches!(
+        lower.as_str(),
+        // 2 vowels (including intermediate states before horn/hat completion such as "uu", "ưo", "oo")
+        "ai" | "ao" | "au" | "ay" | "âu" | "ây"
+            | "eo" | "êu"
+            | "ia" | "iê" | "ie" | "iu"
+            | "oa" | "oă" | "oâ" | "oe" | "oi" | "ôi" | "ơi" | "oo"
+            | "ua" | "uă" | "uâ" | "uô" | "uo" | "uơ" | "ưo" | "ui" | "uy" | "uê" | "ue"
+            | "ưa" | "ươ" | "ưu" | "uu" | "ye" | "yê"
+            // 3 vowels
+            | "ieu" | "iêu"
+            | "oai" | "oay" | "oây" | "oeo"
+            | "uai" | "uay" | "uây"
+            | "uoi" | "uôi" | "uơi" | "ưoi" | "ươi"
+            | "uya" | "uye" | "uyê" | "uyu"
+            | "uou" | "uơu" | "ưou" | "ươu"
+            | "uoc" | "uom" | "uon" | "uong" | "uot"
+            | "ươc" | "ươm" | "ươn" | "ương" | "ươp" | "ươt"
+            | "yeu" | "yêu"
+    )
+}
+
 /// Detects if the current word matches common code tokens:
 /// - snake_case (contains '_')
 /// - camelCase (internal capital letters like 'getUser')
-/// - English/Code starting consonant clusters (cl-, pr-, str-, pl-, fl-, gr-, etc.)
+/// - English/Code starting consonant clusters (f-, j-, z-, cl-, pr-, str-, pl-, fl-, gr-, etc.)
 /// - Specific programming keywords
 pub fn is_programming_or_english(word: &str) -> bool {
     if word.is_empty() {
@@ -81,13 +145,14 @@ pub fn is_programming_or_english(word: &str) -> bool {
         return true;
     }
 
-    // Check leading consonants (e.g. "str" in "string", "cl" in "class", "pr" in "printf")
+    // Check leading consonants (including single non-Vietnamese consonants f-, j-, z- and clusters like cl-, pr-, str-)
     let leading_consonants: String = chars
         .iter()
         .take_while(|c| c.is_alphabetic() && !crate::unicode::is_vietnamese_vowel(**c))
         .collect();
 
-    if leading_consonants.chars().count() >= 2
+    if !leading_consonants.is_empty()
+        && !leading_consonants.eq_ignore_ascii_case("w")
         && !is_valid_vietnamese_initial_cluster(&leading_consonants)
     {
         return true;
@@ -103,7 +168,9 @@ pub fn is_programming_or_english(word: &str) -> bool {
             seen_vowel = true;
             trailing_consonants.clear();
         } else if seen_vowel && c.is_alphabetic() {
-            trailing_consonants.push(c.to_ascii_lowercase());
+            for lc in c.to_lowercase() {
+                trailing_consonants.push(lc);
+            }
             if trailing_consonants.chars().count() >= 2
                 && !matches!(trailing_consonants.as_str(), "ch" | "ng" | "nh")
             {
@@ -113,7 +180,7 @@ pub fn is_programming_or_english(word: &str) -> bool {
     }
 
     // Exact programming keyword matches and common tech words
-    let lower = word.to_ascii_lowercase();
+    let lower = word.to_lowercase();
     if matches!(
         lower.as_str(),
         "async"
@@ -170,6 +237,22 @@ pub fn is_programming_or_english(word: &str) -> bool {
             | "input"
             | "output"
             | "status"
+            | "user"
+            | "users"
+            | "uses"
+            | "used"
+            | "sure"
+            | "sort"
+            | "term"
+            | "text"
+            | "this"
+            | "turn"
+            | "defined"
+            | "dead"
+            | "deed"
+            | "died"
+            | "does"
+            | "down"
     ) {
         return true;
     }
@@ -197,7 +280,7 @@ pub fn is_programming_or_english(word: &str) -> bool {
     false
 }
 
-/// Checks if a word has invalid trailing consonant clusters in composed text.
+/// Checks if a word has invalid trailing consonant clusters or invalid ending consonants in composed text.
 pub fn has_invalid_trailing_cluster(word: &str) -> bool {
     if word.is_empty() {
         return false;
@@ -212,12 +295,26 @@ pub fn has_invalid_trailing_cluster(word: &str) -> bool {
             seen_vowel = true;
             trailing_consonants.clear();
         } else if seen_vowel && c.is_alphabetic() {
-            trailing_consonants.push(c.to_ascii_lowercase());
-            if trailing_consonants.chars().count() >= 2
-                && !matches!(trailing_consonants.as_str(), "ch" | "ng" | "nh")
-            {
+            for lc in c.to_lowercase() {
+                trailing_consonants.push(lc);
+            }
+        }
+    }
+
+    if !trailing_consonants.is_empty() {
+        if trailing_consonants.chars().count() == 1 {
+            let single = trailing_consonants.chars().next().unwrap();
+            // Single consonants that NEVER end a Vietnamese syllable:
+            if matches!(
+                single,
+                'b' | 'd' | 'đ' | 'Đ' | 'f' | 'j' | 'k' | 'l' | 'r' | 's' | 'v' | 'w' | 'x' | 'z'
+            ) {
                 return true;
             }
+        } else if trailing_consonants.chars().count() >= 2
+            && !matches!(trailing_consonants.as_str(), "ch" | "ng" | "nh")
+        {
+            return true;
         }
     }
 

@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use zvariant::{Structure, StructureBuilder, Value};
 
-// Standard IBus Key Codes and Masks
+// Standard IBus Key Codes, Hardware Keycodes (evdev), and Masks
 pub const IBUS_KEY_BACKSPACE: u32 = 0xff08;
+pub const IBUS_KEYCODE_BACKSPACE: u32 = 14;
 pub const IBUS_KEY_TAB: u32 = 0xff09;
 pub const IBUS_KEY_RETURN: u32 = 0xff0d;
 pub const IBUS_KEY_ESCAPE: u32 = 0xff1b;
@@ -37,6 +38,10 @@ pub const IBUS_CAP_LOOKUP_TABLE: u32 = 1 << 2;
 pub const IBUS_CAP_FOCUS: u32 = 1 << 3;
 pub const IBUS_CAP_PROPERTY: u32 = 1 << 4;
 pub const IBUS_CAP_SURROUNDING_TEXT: u32 = 1 << 5;
+
+// Preedit Underline Attributes
+pub const IBUS_ATTR_TYPE_UNDERLINE: u32 = 1;
+pub const IBUS_ATTR_UNDERLINE_NONE: u32 = 0;
 
 // Bus and Interface names
 pub const IBUS_SERVICE: &str = "org.freedesktop.IBus";
@@ -76,6 +81,60 @@ pub fn make_ibus_text(text: &str) -> Value<'static> {
     Value::from(text_struct)
 }
 
+/// Builds an `IBusText` with explicit `IBUS_ATTR_UNDERLINE_NONE` (no underline) for PreeditText.
+pub fn make_ibus_preedit_text(text: &str) -> Value<'static> {
+    let empty_attachments: HashMap<String, Value<'static>> = HashMap::new();
+    let no_underline_attr = Structure::from((
+        "IBusAttribute".to_string(),
+        empty_attachments.clone(),
+        IBUS_ATTR_TYPE_UNDERLINE,
+        IBUS_ATTR_UNDERLINE_NONE,
+        0u32,                        // start_index
+        text.chars().count() as u32, // end_index
+    ));
+
+    let attr_list = Structure::from((
+        "IBusAttrList".to_string(),
+        empty_attachments.clone(),
+        vec![Value::from(no_underline_attr)],
+    ));
+
+    let text_struct = Structure::from((
+        "IBusText".to_string(),
+        empty_attachments,
+        text.to_string(),
+        Value::from(attr_list),
+    ));
+
+    Value::from(text_struct)
+}
+
+/// Extracts the plain UTF-8 string from an incoming `IBusText` D-Bus `Value`.
+pub fn extract_ibus_text(val: &Value<'_>) -> Option<String> {
+    match val {
+        Value::Structure(s) => {
+            let fields = s.fields();
+            if fields.len() >= 3 {
+                match &fields[2] {
+                    Value::Str(text) => Some(text.to_string()),
+                    Value::Value(inner) => {
+                        if let Value::Str(text) = inner.as_ref() {
+                            Some(text.to_string())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        Value::Value(inner) => extract_ibus_text(inner),
+        _ => None,
+    }
+}
+
 /// Builds an `IBusEngineDesc` D-Bus value.
 ///
 /// Signature: `(sa{sv}ssssssssussssssss)`
@@ -112,6 +171,13 @@ pub fn make_engine_desc() -> Value<'static> {
 pub fn make_component() -> Value<'static> {
     let empty_attachments: HashMap<String, Value<'static>> = HashMap::new();
     let engine = make_engine_desc();
+    let exec_cmd = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .filter(|s| s.contains("rs-telex"))
+        .map(|s| format!("{} --ibus", s))
+        .unwrap_or_else(|| "/usr/libexec/ibus-engine-rs-telex --ibus".to_string());
+
     let comp = Structure::from((
         "IBusComponent".to_string(),
         empty_attachments,
@@ -121,7 +187,7 @@ pub fn make_component() -> Value<'static> {
         "MIT".to_string(),
         "duyphan0503".to_string(),
         "https://github.com/duyphan0503/rs-telex".to_string(),
-        "/usr/bin/rs-telex --ibus".to_string(),
+        exec_cmd,
         "rs-telex".to_string(),
         Vec::<Value<'static>>::new(),
         vec![engine],
@@ -140,5 +206,6 @@ mod tests {
         let sig_str = format!("{}", sig);
         println!("make_ibus_text inner signature: {}", sig_str);
         assert_eq!(sig_str, "(sa{sv}sv)");
+        assert_eq!(extract_ibus_text(&val), Some("test".to_string()));
     }
 }
