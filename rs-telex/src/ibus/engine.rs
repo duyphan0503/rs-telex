@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use crate::agent::TypingAgent;
 use crate::ibus::types::*;
 use crate::telex::{TelexAction, TelexBuffer, make_minimal_replace};
 use crate::unicode::Tone;
@@ -7,6 +8,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::{Result, interface};
 
 const FAKE_BACKSPACE_TIMEOUT: Duration = Duration::from_millis(150);
+const MAX_CONTEXT_WORDS: usize = 16;
 
 fn is_modifier_key(keyval: u32) -> bool {
     matches!(
@@ -50,6 +52,9 @@ pub struct IBusEngineService {
     pub pending_fake_backspaces: usize,
     pub last_fake_backspace_time: Option<Instant>,
     pub backspace_delay_ms: u64,
+    pub agent: TypingAgent,
+    pub context_words: Vec<String>,
+    pub agent_enabled: bool,
 }
 
 impl Default for IBusEngineService {
@@ -80,6 +85,15 @@ impl IBusEngineService {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(6);
 
+        let agent_enabled = !matches!(
+            std::env::var("RS_TELEX_AGENT")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "off" | "no"
+        );
+
         Self {
             buffer: TelexBuffer::new(),
             caps: 0,
@@ -96,6 +110,9 @@ impl IBusEngineService {
             pending_fake_backspaces: 0,
             last_fake_backspace_time: None,
             backspace_delay_ms,
+            agent: TypingAgent::new(),
+            context_words: Vec::new(),
+            agent_enabled,
         }
     }
 
@@ -105,6 +122,23 @@ impl IBusEngineService {
         self.pending_fake_backspaces = 0;
         self.last_fake_backspace_time = None;
         self.ctrl_shift_armed = false;
+    }
+
+    pub fn reset_context(&mut self) {
+        self.reset_state();
+        self.context_words.clear();
+        self.agent.clear();
+    }
+
+    pub fn push_completed_word(&mut self, word: &str) {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.context_words.len() >= MAX_CONTEXT_WORDS {
+            self.context_words.remove(0);
+        }
+        self.context_words.push(trimmed.to_string());
     }
 
     /// Returns true only if the focused client is a pure terminal emulator or legacy XIM client
@@ -141,6 +175,24 @@ impl IBusEngineService {
             CommitStrategy::ForwardKeyEvent => false,
             CommitStrategy::SurroundingText => true,
             CommitStrategy::Auto => !self.is_terminal_client(),
+        }
+    }
+
+    /// Refreshes the AI Agent suggestion bar (using `UpdateAuxiliaryText` — Zero-Preedit, no underline).
+    async fn refresh_agent_auxiliary(&mut self, emitter: &SignalEmitter<'_>) {
+        if !self.agent_enabled || self.context_words.is_empty() {
+            let _ = Self::hide_auxiliary_text(emitter).await;
+            return;
+        }
+        let context_sentence = self.context_words.join(" ");
+        if let Some(suggestion) = self.agent.analyze_context(&context_sentence)
+            && !suggestion.is_empty()
+        {
+            let aux_str = suggestion.format_auxiliary_bar();
+            let text_val = make_ibus_text(&aux_str);
+            let _ = Self::update_auxiliary_text(emitter, text_val, true).await;
+        } else {
+            let _ = Self::hide_auxiliary_text(emitter).await;
         }
     }
 
@@ -246,7 +298,8 @@ impl IBusEngineService {
             if is_ctrl_or_shift_key && self.ctrl_shift_armed {
                 self.ctrl_shift_armed = false;
                 self.enabled = !self.enabled;
-                self.reset_state();
+                self.reset_context();
+                let _ = Self::hide_auxiliary_text(&emitter).await;
                 super::log::log_info(&format!(
                     "Mode toggled via Ctrl+Shift release: enabled={}",
                     self.enabled
@@ -299,13 +352,16 @@ impl IBusEngineService {
         // 5. Quick Mode Toggle via Alt + Z
         if has_alt && !has_ctrl && !has_super && (keyval == 'z' as u32 || keyval == 'Z' as u32) {
             self.enabled = !self.enabled;
-            self.reset_state();
+            self.reset_context();
+            let _ = Self::hide_auxiliary_text(&emitter).await;
             super::log::log_info(&format!("Mode toggled via Alt+Z: enabled={}", self.enabled));
             return true;
         }
 
-        // 6. Escape key: temporary English mode or buffer reset
+        // 6. Escape key: hide AI suggestion bar if visible, or toggle temporary English / reset buffer
         if keyval == IBUS_KEY_ESCAPE {
+            self.agent.clear();
+            let _ = Self::hide_auxiliary_text(&emitter).await;
             if !self.buffer.is_empty() {
                 self.reset_state();
                 self.temporary_english = false;
@@ -323,9 +379,73 @@ impl IBusEngineService {
             return false;
         }
 
-        // 8. System shortcuts (Ctrl+C, Ctrl+V, Alt+Tab, etc.)
+        // 8. AI Agent & System shortcuts (IDE-safe home-row shortcuts: Ctrl+;, Ctrl+', Alt+[ ] \, Ctrl+Z)
         if has_ctrl || has_alt || has_super {
-            // Ctrl+Z word undo: ONLY active while currently typing a transformed Vietnamese word
+            // 8a. Ctrl + ; (semicolon on home row): Accept AI Agent spell correction in-place
+            // (100% conflict-free with VS Code `Ctrl+.` Quick Fix and JetBrains shortcuts)
+            if self.agent_enabled
+                && has_ctrl
+                && !has_shift
+                && !has_alt
+                && !has_super
+                && keyval == ';' as u32
+                && self.buffer.is_empty()
+                && let Some(suggestion) = self.agent.get_latest_suggestion()
+                && let Some(corr) = suggestion.spell_correction
+            {
+                let backspaces = corr.original.chars().count() + 1;
+                let replacement = format!("{} ", corr.corrected);
+                self.execute_replace(&emitter, &corr.original, backspaces, &replacement)
+                    .await;
+
+                for _ in 0..corr.replace_word_count.min(self.context_words.len()) {
+                    self.context_words.pop();
+                }
+                for w in corr.corrected.split_whitespace() {
+                    self.push_completed_word(w);
+                }
+                self.refresh_agent_auxiliary(&emitter).await;
+                return true;
+            }
+
+            // 8b. Ctrl + ' (apostrophe on home row) for top prediction #1,
+            // or Alt + [ / Alt + ] / Alt + \ for predictions 1, 2, 3
+            // (100% conflict-free with JetBrains/VS Code/Browser `Alt+1..3` tool windows & tabs)
+            let predicted_idx = if has_ctrl
+                && !has_shift
+                && !has_alt
+                && !has_super
+                && keyval == '\'' as u32
+            {
+                Some(0usize)
+            } else if has_alt && !has_ctrl && !has_shift && !has_super {
+                match keyval {
+                    0x5b => Some(0usize), // '[' -> prediction #1
+                    0x5d => Some(1usize), // ']' -> prediction #2
+                    0x5c => Some(2usize), // '\' -> prediction #3
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            if self.agent_enabled
+                && self.buffer.is_empty()
+                && let Some(idx) = predicted_idx
+                && let Some(suggestion) = self.agent.get_latest_suggestion()
+                && let Some(chosen_word) = suggestion.next_words.get(idx).cloned()
+            {
+                let to_commit = format!("{} ", chosen_word);
+                let text_val = make_ibus_text(&to_commit);
+                let _ = Self::commit_text(&emitter, text_val).await;
+                for w in chosen_word.split_whitespace() {
+                    self.push_completed_word(w);
+                }
+                self.refresh_agent_auxiliary(&emitter).await;
+                return true;
+            }
+
+            // 8c. Ctrl+Z word undo: ONLY active while currently typing a transformed Vietnamese word
             if has_ctrl
                 && !has_shift
                 && !has_alt
@@ -351,6 +471,7 @@ impl IBusEngineService {
                 }
             }
             self.reset_state();
+            let _ = Self::hide_auxiliary_text(&emitter).await;
             return false;
         }
 
@@ -362,11 +483,23 @@ impl IBusEngineService {
                     if self.buffer.is_empty() {
                         self.undo_history = None;
                     }
+                } else {
+                    self.agent.clear();
+                    let _ = Self::hide_auxiliary_text(&emitter).await;
                 }
                 return false;
             }
-            IBUS_KEY_SPACE
-            | IBUS_KEY_RETURN
+            IBUS_KEY_SPACE => {
+                if !self.buffer.composed.is_empty() {
+                    let completed = self.buffer.composed.clone();
+                    self.push_completed_word(&completed);
+                }
+                self.reset_state();
+                self.temporary_english = false;
+                self.refresh_agent_auxiliary(&emitter).await;
+                return false;
+            }
+            IBUS_KEY_RETURN
             | IBUS_KEY_TAB
             | IBUS_KEY_LEFT
             | IBUS_KEY_RIGHT
@@ -376,8 +509,9 @@ impl IBusEngineService {
             | 0xff50..=0xff6b // Home, End, PageUp, PageDown, Insert
             | 0xff8d // KP_Enter
             | 0xffbe..=0xffcb => { // F1..F12
-                self.reset_state();
+                self.reset_context();
                 self.temporary_english = false;
+                let _ = Self::hide_auxiliary_text(&emitter).await;
                 return false;
             }
             _ => {}
@@ -402,8 +536,18 @@ impl IBusEngineService {
 
         // 11. Non-alphabetic characters (punctuation, symbols, digits), preserving '_' for snake_case identifiers
         if !ch.is_alphabetic() && ch != '_' {
-            self.reset_state();
+            if matches!(ch, '.' | ',' | '!' | '?' | ';' | ':') {
+                self.reset_context();
+            } else {
+                self.reset_state();
+            }
+            let _ = Self::hide_auxiliary_text(&emitter).await;
             return false;
+        }
+
+        // Hide previous word's suggestion bar once the user starts typing the next word
+        if self.buffer.is_empty() {
+            let _ = Self::hide_auxiliary_text(&emitter).await;
         }
 
         // 12. Process character with TelexBuffer
@@ -479,9 +623,10 @@ impl IBusEngineService {
 
     async fn focus_in(&mut self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
         super::log::log_info("focus_in");
-        self.reset_state();
+        self.reset_context();
         self.surrounding_valid = false;
         let _ = Self::hide_preedit_text(&emitter).await;
+        let _ = Self::hide_auxiliary_text(&emitter).await;
         let _ = Self::require_surrounding_text(&emitter).await;
     }
 
@@ -496,43 +641,47 @@ impl IBusEngineService {
             object_path, client
         ));
         self.client_name = client.to_string();
-        self.reset_state();
+        self.reset_context();
         self.surrounding_valid = false;
         let _ = Self::hide_preedit_text(&emitter).await;
+        let _ = Self::hide_auxiliary_text(&emitter).await;
         let _ = Self::require_surrounding_text(&emitter).await;
     }
 
     async fn focus_out(&mut self) {
         super::log::log_info("focus_out");
-        self.reset_state();
+        self.reset_context();
         self.surrounding_valid = false;
     }
 
     async fn focus_out_id(&mut self, object_path: &str) {
         super::log::log_info(&format!("focus_out_id: object_path='{}'", object_path));
-        self.reset_state();
+        self.reset_context();
         self.surrounding_valid = false;
     }
 
     async fn reset(&mut self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
         super::log::log_info("reset");
-        self.reset_state();
+        self.reset_context();
         let _ = Self::hide_preedit_text(&emitter).await;
+        let _ = Self::hide_auxiliary_text(&emitter).await;
     }
 
     async fn enable(&mut self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
         super::log::log_info("enable");
         self.enabled = true;
-        self.reset_state();
+        self.reset_context();
         let _ = Self::hide_preedit_text(&emitter).await;
+        let _ = Self::hide_auxiliary_text(&emitter).await;
         let _ = Self::require_surrounding_text(&emitter).await;
     }
 
     async fn disable(&mut self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
         super::log::log_info("disable");
         self.enabled = false;
-        self.reset_state();
+        self.reset_context();
         let _ = Self::hide_preedit_text(&emitter).await;
+        let _ = Self::hide_auxiliary_text(&emitter).await;
     }
 
     async fn set_cursor_location(&mut self, x: i32, y: i32, w: i32, h: i32) {
@@ -566,6 +715,16 @@ impl IBusEngineService {
 
     #[zbus(signal)]
     async fn hide_preedit_text(emitter: &SignalEmitter<'_>) -> Result<()>;
+
+    #[zbus(signal)]
+    async fn update_auxiliary_text(
+        emitter: &SignalEmitter<'_>,
+        text: zvariant::Value<'_>,
+        visible: bool,
+    ) -> Result<()>;
+
+    #[zbus(signal)]
+    async fn hide_auxiliary_text(emitter: &SignalEmitter<'_>) -> Result<()>;
 
     #[zbus(signal)]
     async fn delete_surrounding_text(

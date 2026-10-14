@@ -1,8 +1,10 @@
+pub mod agent;
 pub mod ibus;
 pub mod syllable;
 pub mod telex;
 pub mod unicode;
 
+use agent::TypingAgent;
 use ibus::IBusClient;
 use std::env;
 use telex::{TelexAction, TelexBuffer};
@@ -93,12 +95,36 @@ fn run_smoke_test() -> bool {
     all_passed
 }
 
+fn run_agent_demo() {
+    println!(
+        "=== Running AI Typing Agent ({}) ===",
+        agent::HF_MODEL_ID
+    );
+    let agent = TypingAgent::new();
+    let samples = [
+        "xin chào",
+        "sử lý",
+        "bổ xung dữ",
+        "chương trinh",
+        "xác xuất",
+        "teh",
+        "please",
+        "async",
+    ];
+    for ctx in samples {
+        if let Some(sugg) = agent.analyze_context(ctx) {
+            println!("Context: {:<22} -> {}", ctx, sugg.format_auxiliary_bar());
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let is_ibus = args.iter().any(|arg| arg == "--ibus");
     let is_standalone = args.iter().any(|arg| arg == "--standalone" || arg == "-s");
     let is_xml = args.iter().any(|arg| arg == "--xml");
     let is_test = args.iter().any(|arg| arg == "--test" || arg == "-t");
+    let is_agent_test = args.iter().any(|arg| arg == "--agent-test");
     let is_version = args.iter().any(|arg| arg == "--version" || arg == "-v");
 
     if is_version {
@@ -108,6 +134,11 @@ fn main() {
 
     if is_xml {
         print_component_xml();
+        return;
+    }
+
+    if is_agent_test {
+        run_agent_demo();
         return;
     }
 
@@ -142,6 +173,7 @@ fn main() {
     println!("  rs-telex --standalone   Run as standalone engine and register with IBus");
     println!("  rs-telex --xml          Output IBus component XML");
     println!("  rs-telex --test         Run self tests");
+    println!("  rs-telex --agent-test   Run AI Agent (onnx-community/Qwen2.5-0.5B-Instruct) demo");
     println!();
     run_smoke_test();
 }
@@ -622,5 +654,38 @@ mod tests {
 
         engine.client_name = "jetbrains-rustrover".to_string();
         assert!(engine.can_use_surrounding_text("chao", 2));
+    }
+
+    #[test]
+    fn test_ai_agent_spell_correction_and_next_word_prediction() {
+        use crate::agent::TypingAgent;
+
+        let agent = TypingAgent::new();
+
+        // 1. Vietnamese contextual spell correction ("sử lý" -> "xử lý")
+        let s1 = agent
+            .analyze_context("sử lý")
+            .expect("should suggest spell fix for 'sử lý'");
+        let corr1 = s1
+            .spell_correction
+            .as_ref()
+            .expect("should fix 'sử lý' -> 'xử lý'");
+        assert_eq!(corr1.corrected, "xử lý");
+
+        // 2. Vietnamese next-word prediction ("xin chào" -> ["bạn", "mọi người", "anh"])
+        let s2 = agent
+            .analyze_context("xin chào")
+            .expect("should suggest next words for 'xin chào'");
+        assert!(s2.next_words.contains(&"bạn".to_string()));
+
+        // 3. English contextual spell correction + next-word prediction ("teh" -> "the")
+        let s3 = agent
+            .analyze_context("teh")
+            .expect("should fix English typo 'teh'");
+        assert_eq!(
+            s3.spell_correction.as_ref().map(|c| c.corrected.as_str()),
+            Some("the")
+        );
+        assert!(s3.next_words.contains(&"system".to_string()));
     }
 }

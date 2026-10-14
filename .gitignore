@@ -31,5 +31,8 @@ CLAUDE.md
 .codegraph/
 .omo/
 .claude/
-rs-telex-ubuntu-26.04-fixed2*
+
+# Local archives and unpack folders
+rs-telex-ubuntu-26.04-fixed*
+rs-telex-ubuntu-26.04-fixed*.zip
 plan.md
