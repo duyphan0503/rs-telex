@@ -62,7 +62,9 @@ fn run_smoke_test() -> bool {
         for ch in input.chars() {
             match buffer.process_char(ch) {
                 TelexAction::PassThrough(c) => {
-                    rendered.push(c);
+                    if c != '\0' {
+                        rendered.push(c);
+                    }
                 }
                 TelexAction::Replace {
                     backspaces,
@@ -146,7 +148,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::telex::{TelexAction, TelexBuffer};
+    use super::telex::{TelexAction, TelexBuffer, make_minimal_replace};
 
     fn type_string(input: &str) -> String {
         let mut buf = TelexBuffer::new();
@@ -176,6 +178,45 @@ mod tests {
         assert_eq!(type_string("ddi"), "đi");
         assert_eq!(type_string("awn"), "ăn");
         assert_eq!(type_string("uow"), "ươ");
+    }
+
+    #[test]
+    fn test_minimal_suffix_diff() {
+        // Verify that make_minimal_replace only deletes the changed suffix, not the entire word
+        assert_eq!(
+            make_minimal_replace("khong", "không"),
+            TelexAction::Replace {
+                backspaces: 3,
+                new_text: "ông".to_string()
+            }
+        );
+        assert_eq!(
+            make_minimal_replace("chao", "chào"),
+            TelexAction::Replace {
+                backspaces: 2,
+                new_text: "ào".to_string()
+            }
+        );
+        assert_eq!(
+            make_minimal_replace("nguye", "nguyê"),
+            TelexAction::Replace {
+                backspaces: 1,
+                new_text: "ê".to_string()
+            }
+        );
+
+        let mut buf = TelexBuffer::new();
+        for ch in "khong".chars() {
+            buf.process_char(ch);
+        }
+        let action = buf.process_char('o');
+        assert_eq!(
+            action,
+            TelexAction::Replace {
+                backspaces: 3,
+                new_text: "ông".to_string()
+            }
+        );
     }
 
     #[test]
@@ -306,6 +347,11 @@ mod tests {
         assert_eq!(type_string("ASF"), "À");
         assert_eq!(type_string("ASZ"), "A");
         assert_eq!(type_string("AASZ"), "Â");
+        // Test uppercase undo preservation
+        assert_eq!(type_string("AAA"), "AA");
+        assert_eq!(type_string("EEE"), "EE");
+        assert_eq!(type_string("OOO"), "OO");
+        assert_eq!(type_string("DDD"), "DD");
     }
 
     #[test]
@@ -473,11 +519,108 @@ mod tests {
     }
 
     #[test]
+    fn test_vm_discovered_bug_fixes() {
+        // 1. "quă-" family (never "qưa" or "qưan")
+        assert_eq!(type_string("quaw"), "quă");
+        assert_eq!(type_string("quawn"), "quăn");
+        assert_eq!(type_string("quanw"), "quăn");
+        assert_eq!(type_string("quawns"), "quắn");
+        assert_eq!(type_string("quanws"), "quắn");
+        assert_eq!(type_string("quansw"), "quắn");
+        assert_eq!(type_string("quasnw"), "quắn");
+        assert_eq!(type_string("quawng"), "quăng");
+        assert_eq!(type_string("quangw"), "quăng");
+        assert_eq!(type_string("quawngs"), "quắng");
+        assert_eq!(type_string("quangsw"), "quắng");
+
+        // 2. Tone rebalancing when vowel mark is typed AFTER tone key
+        assert_eq!(type_string("tiese"), "tiế");
+        assert_eq!(type_string("tiefe"), "tiề");
+        assert_eq!(type_string("cuoso"), "cuố");
+        assert_eq!(type_string("muofo"), "muồ");
+        assert_eq!(type_string("tuosw"), "tướ");
+        assert_eq!(type_string("buosw"), "bướ");
+        assert_eq!(type_string("yeuse"), "yếu");
+        assert_eq!(type_string("cuusw"), "cứu");
+
+        // 3. Single-'w' "tuwongf" / "nuwocs" / "nguwoif" normalization into "ươ"
+        assert_eq!(type_string("tuwongf"), "tường");
+        assert_eq!(type_string("dduwongf"), "đường");
+        assert_eq!(type_string("nuwocs"), "nước");
+        assert_eq!(type_string("duwocj"), "dược");
+        assert_eq!(type_string("nguwoif"), "người");
+        assert_eq!(type_string("muwoif"), "mười");
+
+        // 4. Triphthongs "uay", "uây", "oây"
+        assert_eq!(type_string("khuayr"), "khuảy");
+        assert_eq!(type_string("khuaayr"), "khuẩy");
+        assert_eq!(type_string("khuayar"), "khuẩy");
+        assert_eq!(type_string("khuayra"), "khuẩy");
+        assert_eq!(type_string("xoaays"), "xoấy");
+
+        // 5. Common English & IDE words starting with f-, j-, z- or common developer tokens
+        assert_eq!(type_string("for"), "for");
+        assert_eq!(type_string("form"), "form");
+        assert_eq!(type_string("first"), "first");
+        assert_eq!(type_string("file"), "file");
+        assert_eq!(type_string("find"), "find");
+        assert_eq!(type_string("json"), "json");
+        assert_eq!(type_string("zero"), "zero");
+        assert_eq!(type_string("user"), "user");
+        assert_eq!(type_string("uses"), "uses");
+        assert_eq!(type_string("sort"), "sort");
+        assert_eq!(type_string("term"), "term");
+        assert_eq!(type_string("text"), "text");
+        assert_eq!(type_string("this"), "this");
+        assert_eq!(type_string("turn"), "turn");
+        assert_eq!(type_string("defined"), "defined");
+        assert_eq!(type_string("dead"), "dead");
+        assert_eq!(type_string("does"), "does");
+        assert_eq!(type_string("down"), "down");
+    }
+
+    #[test]
     fn test_disabled_engine_mode() {
         let mut engine = crate::ibus::engine::IBusEngineService::new();
         engine.enabled = false;
         // When disabled, buffer remains empty and never applies Telex
         assert!(!engine.enabled);
         assert!(engine.buffer.is_empty());
+    }
+
+    #[test]
+    fn test_hybrid_commit_strategy_selection() {
+        use crate::ibus::engine::{CommitStrategy, IBusEngineService};
+        use crate::ibus::types::IBUS_CAP_SURROUNDING_TEXT;
+
+        let mut engine = IBusEngineService::new();
+        engine.commit_strategy = CommitStrategy::Auto;
+
+        // 1. Without IBUS_CAP_SURROUNDING_TEXT -> must fallback to ForwardKeyEvent (false)
+        engine.caps = 0;
+        assert!(!engine.can_use_surrounding_text("chao", 2));
+
+        // 2. With IBUS_CAP_SURROUNDING_TEXT, valid surrounding_text matching "xin chao", native GTK4 client -> true
+        engine.caps = IBUS_CAP_SURROUNDING_TEXT;
+        engine.client_name = "gtk4-im".to_string();
+        engine.surrounding_text = "xin chao".to_string();
+        engine.surrounding_cursor = 8;
+        engine.surrounding_anchor = 8;
+        engine.surrounding_valid = true;
+        assert!(engine.can_use_surrounding_text("chao", 2));
+
+        // 3. In Terminal (Ptyxis / Alacritty / XIM) -> must use ForwardKeyEvent (false)
+        engine.client_name = "org.gnome.Ptyxis".to_string();
+        assert!(!engine.can_use_surrounding_text("chao", 2));
+
+        engine.client_name = "xim".to_string();
+        assert!(!engine.can_use_surrounding_text("chao", 2));
+
+        // 4. In Wayland IDEs/apps with IBUS_CAP_SURROUNDING_TEXT -> consistently use SurroundingText (true)
+        engine.client_name = "code".to_string();
+        assert!(engine.can_use_surrounding_text("chao", 2));
+
+        engine.client_name = "jetbrains-rustrover".to_string();
+        assert!(engine.can_use_surrounding_text("chao", 2));
     }
 }

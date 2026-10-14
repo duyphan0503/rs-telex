@@ -14,6 +14,27 @@ pub enum TelexAction {
     Replace { backspaces: usize, new_text: String },
 }
 
+/// Computes the minimal suffix replacement needed to transform `old_composed` into `new_composed`
+/// without deleting unchanged leading characters of the current word.
+pub fn make_minimal_replace(old_composed: &str, new_composed: &str) -> TelexAction {
+    let old_chars: Vec<char> = old_composed.chars().collect();
+    let new_chars: Vec<char> = new_composed.chars().collect();
+
+    let common_len = old_chars
+        .iter()
+        .zip(new_chars.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let backspaces = old_chars.len().saturating_sub(common_len);
+    let new_suffix: String = new_chars.into_iter().skip(common_len).collect();
+
+    TelexAction::Replace {
+        backspaces,
+        new_text: new_suffix,
+    }
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct TelexBuffer {
     pub raw: String,
@@ -58,8 +79,34 @@ impl TelexBuffer {
                     break;
                 }
             }
+            let has_marks = self
+                .composed
+                .chars()
+                .any(|c| has_hat(c) || has_horn(c) || has_breve(c));
+            if self.current_tone == Tone::None && !has_marks {
+                self.raw = self.composed.clone();
+                self.is_english = is_programming_or_english(&self.composed);
+            }
         }
         popped
+    }
+
+    /// Completes a vowel modification (hat, horn, breve), rebalancing any active tone mark
+    /// to its proper vowel position (e.g. "tíe" + 'e' -> "tiế", "túo" + 'w' -> "tướ", "cúo" + 'o' -> "cuố").
+    fn finish_vowel_modification(
+        &mut self,
+        old_composed: &str,
+        new_composed: String,
+        raw_char: char,
+    ) -> TelexAction {
+        let final_composed = if self.current_tone != Tone::None {
+            rebalance_tone_str(&new_composed, self.current_tone).unwrap_or(new_composed)
+        } else {
+            new_composed
+        };
+        self.composed = final_composed;
+        self.raw.push(raw_char);
+        make_minimal_replace(old_composed, &self.composed)
     }
 
     /// Process a newly pressed character
@@ -167,7 +214,7 @@ impl TelexBuffer {
             if candidate_composed.eq_ignore_ascii_case("russt")
                 || candidate_raw.eq_ignore_ascii_case("russt")
             {
-                let old_len = self.composed.chars().count();
+                let old_composed = self.composed.clone();
                 let restored = if candidate_composed
                     .chars()
                     .next()
@@ -182,25 +229,19 @@ impl TelexBuffer {
                 self.raw = restored.clone();
                 self.current_tone = Tone::None;
                 self.is_english = true;
-                return TelexAction::Replace {
-                    backspaces: old_len,
-                    new_text: restored,
-                };
+                return make_minimal_replace(&old_composed, &restored);
             }
 
             // Auto-restore raw text only for recognized code keywords
             if self.current_tone != Tone::None || self.composed != self.raw {
-                let old_len = self.composed.chars().count();
+                let old_composed = self.composed.clone();
                 let mut restored = self.raw.clone();
                 restored.push(c);
                 self.composed = restored.clone();
                 self.raw = restored.clone();
                 self.current_tone = Tone::None;
                 self.is_english = true;
-                return TelexAction::Replace {
-                    backspaces: old_len,
-                    new_text: restored,
-                };
+                return make_minimal_replace(&old_composed, &restored);
             }
             self.is_english = true;
             self.raw.push(c);
@@ -208,19 +249,28 @@ impl TelexBuffer {
             return TelexAction::PassThrough(c);
         }
 
+        // Normalize "ưo" -> "ươ" when followed by a final consonant or semivowel (e.g. "tuwongf" -> "tường", "nuwocs" -> "nước")
+        let mut working_candidate = candidate_composed.clone();
+        let mut modified = false;
+        if let Some(normalized) = normalize_uo_horn_str(&working_candidate) {
+            working_candidate = normalized;
+            modified = true;
+        }
+
         // Check if adding this character warrants tone re-balancing (e.g. "tòa" + 'n' -> "toàn", "hóa" + 'c' -> "hoác")
-        if self.current_tone != Tone::None && !self.composed.is_empty() {
-            let mut candidate = self.composed.clone();
-            candidate.push(c);
-            if let Some(rebalanced) = rebalance_tone_str(&candidate, self.current_tone) {
-                let old_len = self.composed.chars().count();
-                self.composed = rebalanced.clone();
-                self.raw.push(c);
-                return TelexAction::Replace {
-                    backspaces: old_len,
-                    new_text: rebalanced,
-                };
-            }
+        if self.current_tone != Tone::None
+            && !self.composed.is_empty()
+            && let Some(rebalanced) = rebalance_tone_str(&working_candidate, self.current_tone)
+        {
+            working_candidate = rebalanced;
+            modified = true;
+        }
+
+        if modified {
+            let old_composed = self.composed.clone();
+            self.composed = working_candidate.clone();
+            self.raw.push(c);
+            return make_minimal_replace(&old_composed, &working_candidate);
         }
 
         self.raw.push(c);
@@ -236,8 +286,17 @@ impl TelexBuffer {
             return None;
         }
 
-        let old_len = self.composed.chars().count();
+        let mut candidate_raw = self.raw.clone();
+        candidate_raw.push(c);
+        if is_exact_code_keyword(&candidate_raw) {
+            return None;
+        }
+
+        let old_composed = self.composed.clone();
         let chars: Vec<char> = self.composed.chars().collect();
+        let starts_with_qu = chars.len() >= 2
+            && chars[0].eq_ignore_ascii_case(&'q')
+            && to_base_vowel(chars[1]).eq_ignore_ascii_case(&'u');
 
         match lower {
             'w' => {
@@ -246,20 +305,19 @@ impl TelexBuffer {
                     let u_char = if chars[0].is_uppercase() { 'Ư' } else { 'ư' };
                     self.composed = u_char.to_string();
                     self.raw = self.composed.clone();
-                    return Some(TelexAction::Replace {
-                        backspaces: 1,
-                        new_text: self.composed.clone(),
-                    });
+                    return Some(make_minimal_replace(&old_composed, &self.composed));
                 }
 
-                // Case 1: "uo" -> "ươ" (e.g., "đuoc" + "w" -> "đươc", "muon" + "w" -> "mươn")
+                // Case 1: "uo" or "ưo" -> "ươ" (e.g., "đuoc" + "w" -> "đươc", "tuwo" + "w" -> "tươ")
                 for i in 0..chars.len().saturating_sub(1) {
+                    if starts_with_qu && i == 1 {
+                        continue;
+                    }
                     let base_u = to_base_vowel(chars[i]).to_ascii_lowercase();
                     let base_o = to_base_vowel(chars[i + 1]).to_ascii_lowercase();
                     if base_u == 'u'
                         && base_o == 'o'
-                        && !has_horn(chars[i])
-                        && !has_horn(chars[i + 1])
+                        && (!has_horn(chars[i]) || !has_horn(chars[i + 1]))
                     {
                         let mut new_chars = chars.clone();
                         let tone_u = get_tone(chars[i]);
@@ -274,17 +332,15 @@ impl TelexBuffer {
                         new_chars[i + 1] = apply_tone(o_horn, tone_o);
 
                         let new_composed: String = new_chars.into_iter().collect();
-                        self.composed = new_composed.clone();
-                        self.raw.push(c);
-                        return Some(TelexAction::Replace {
-                            backspaces: old_len,
-                            new_text: new_composed,
-                        });
+                        return Some(self.finish_vowel_modification(&old_composed, new_composed, c));
                     }
                 }
 
                 // Case 2: "uu" -> "ưu" (e.g., "luu" + "w" -> "lưu", "huu" + "w" -> "hưu", "muu" + "w" -> "mưu")
                 for i in 0..chars.len().saturating_sub(1) {
+                    if starts_with_qu && i == 1 {
+                        continue;
+                    }
                     let base_u1 = to_base_vowel(chars[i]).to_ascii_lowercase();
                     let base_u2 = to_base_vowel(chars[i + 1]).to_ascii_lowercase();
                     if base_u1 == 'u'
@@ -299,12 +355,7 @@ impl TelexBuffer {
                         // chars[i+1] stays 'u'
 
                         let new_composed: String = new_chars.into_iter().collect();
-                        self.composed = new_composed.clone();
-                        self.raw.push(c);
-                        return Some(TelexAction::Replace {
-                            backspaces: old_len,
-                            new_text: new_composed,
-                        });
+                        return Some(self.finish_vowel_modification(&old_composed, new_composed, c));
                     }
                 }
 
@@ -327,17 +378,15 @@ impl TelexBuffer {
                         new_chars[i + 1] = apply_tone(a_breve, tone_a);
 
                         let new_composed: String = new_chars.into_iter().collect();
-                        self.composed = new_composed.clone();
-                        self.raw.push(c);
-                        return Some(TelexAction::Replace {
-                            backspaces: old_len,
-                            new_text: new_composed,
-                        });
+                        return Some(self.finish_vowel_modification(&old_composed, new_composed, c));
                     }
                 }
 
-                // Case 4: "ua" -> "ưa" (e.g., "chua" + "w" -> "chưa", "mua" + "w" -> "mưa")
+                // Case 4: "ua" -> "ưa" (e.g., "chua" + "w" -> "chưa", "mua" + "w" -> "mưa", but NEVER "qua" -> "qưa"!)
                 for i in 0..chars.len().saturating_sub(1) {
+                    if starts_with_qu && i == 1 {
+                        continue;
+                    }
                     let base_u = to_base_vowel(chars[i]).to_ascii_lowercase();
                     let base_a = to_base_vowel(chars[i + 1]).to_ascii_lowercase();
                     if base_u == 'u' && base_a == 'a' && !has_horn(chars[i]) {
@@ -347,12 +396,7 @@ impl TelexBuffer {
                         new_chars[i] = apply_tone(u_horn, tone_u);
 
                         let new_composed: String = new_chars.into_iter().collect();
-                        self.composed = new_composed.clone();
-                        self.raw.push(c);
-                        return Some(TelexAction::Replace {
-                            backspaces: old_len,
-                            new_text: new_composed,
-                        });
+                        return Some(self.finish_vowel_modification(&old_composed, new_composed, c));
                     }
                 }
 
@@ -365,12 +409,7 @@ impl TelexBuffer {
                         let mut new_chars = chars.clone();
                         new_chars[i] = apply_tone(a_breve, tone);
                         let new_composed: String = new_chars.into_iter().collect();
-                        self.composed = new_composed.clone();
-                        self.raw.push(c);
-                        return Some(TelexAction::Replace {
-                            backspaces: old_len,
-                            new_text: new_composed,
-                        });
+                        return Some(self.finish_vowel_modification(&old_composed, new_composed, c));
                     }
                 }
 
@@ -383,17 +422,15 @@ impl TelexBuffer {
                         let mut new_chars = chars.clone();
                         new_chars[i] = apply_tone(o_horn, tone);
                         let new_composed: String = new_chars.into_iter().collect();
-                        self.composed = new_composed.clone();
-                        self.raw.push(c);
-                        return Some(TelexAction::Replace {
-                            backspaces: old_len,
-                            new_text: new_composed,
-                        });
+                        return Some(self.finish_vowel_modification(&old_composed, new_composed, c));
                     }
                 }
 
-                // Case 7: Single 'u' -> 'ư'
+                // Case 7: Single 'u' -> 'ư' (skip 'u' in initial "qu" cluster so "quă" reaches Case 8)
                 for i in (0..chars.len()).rev() {
+                    if starts_with_qu && i == 1 {
+                        continue;
+                    }
                     let base = to_base_vowel(chars[i]).to_ascii_lowercase();
                     if base == 'u'
                         && !has_horn(chars[i])
@@ -402,12 +439,7 @@ impl TelexBuffer {
                         let mut new_chars = chars.clone();
                         new_chars[i] = horned;
                         let new_composed: String = new_chars.into_iter().collect();
-                        self.composed = new_composed.clone();
-                        self.raw.push(c);
-                        return Some(TelexAction::Replace {
-                            backspaces: old_len,
-                            new_text: new_composed,
-                        });
+                        return Some(self.finish_vowel_modification(&old_composed, new_composed, c));
                     }
                 }
 
@@ -422,12 +454,7 @@ impl TelexBuffer {
                         let mut new_chars = chars.clone();
                         new_chars[i] = breved;
                         let new_composed: String = new_chars.into_iter().collect();
-                        self.composed = new_composed.clone();
-                        self.raw.push(c);
-                        return Some(TelexAction::Replace {
-                            backspaces: old_len,
-                            new_text: new_composed,
-                        });
+                        return Some(self.finish_vowel_modification(&old_composed, new_composed, c));
                     }
                 }
 
@@ -448,12 +475,7 @@ impl TelexBuffer {
                         let mut new_chars = chars.clone();
                         new_chars[i] = horned;
                         let new_composed: String = new_chars.into_iter().collect();
-                        self.composed = new_composed.clone();
-                        self.raw.push(c);
-                        return Some(TelexAction::Replace {
-                            backspaces: old_len,
-                            new_text: new_composed,
-                        });
+                        return Some(self.finish_vowel_modification(&old_composed, new_composed, c));
                     }
                 }
 
@@ -468,11 +490,8 @@ impl TelexBuffer {
                     }
                     unmod.push(c);
                     self.composed = unmod.clone();
-                    self.raw = unmod.clone();
-                    return Some(TelexAction::Replace {
-                        backspaces: old_len,
-                        new_text: unmod,
-                    });
+                    self.raw = unmod;
+                    return Some(make_minimal_replace(&old_composed, &self.composed));
                 }
             }
 
@@ -486,12 +505,7 @@ impl TelexBuffer {
                         let mut new_chars = chars.clone();
                         new_chars[i] = apply_tone(a_hat, tone);
                         let new_composed: String = new_chars.into_iter().collect();
-                        self.composed = new_composed.clone();
-                        self.raw.push(c);
-                        return Some(TelexAction::Replace {
-                            backspaces: old_len,
-                            new_text: new_composed,
-                        });
+                        return Some(self.finish_vowel_modification(&old_composed, new_composed, c));
                     }
                 }
 
@@ -504,15 +518,10 @@ impl TelexBuffer {
                     let mut new_chars = chars.clone();
                     new_chars[idx] = hatted;
                     let new_composed: String = new_chars.into_iter().collect();
-                    self.composed = new_composed.clone();
-                    self.raw.push(c);
-                    return Some(TelexAction::Replace {
-                        backspaces: old_len,
-                        new_text: new_composed,
-                    });
+                    return Some(self.finish_vowel_modification(&old_composed, new_composed, c));
                 }
 
-                // 3. Undo 'a' modification if 'â' already exists (e.g., "vân" + "a" -> "vana")
+                // 3. Undo 'a' modification if 'â' already exists (e.g., "vân" + "a" -> "vana", "AA" + "A" -> "AA")
                 let has_a_hat = chars
                     .iter()
                     .any(|&ch| has_hat(ch) && to_base_vowel(ch).eq_ignore_ascii_case(&'a'));
@@ -521,18 +530,16 @@ impl TelexBuffer {
                     for &ch in &chars {
                         if has_hat(ch) && to_base_vowel(ch).eq_ignore_ascii_case(&'a') {
                             let tone = get_tone(ch);
-                            unmod.push(apply_tone('a', tone));
+                            let base_a = if ch.is_uppercase() { 'A' } else { 'a' };
+                            unmod.push(apply_tone(base_a, tone));
                         } else {
                             unmod.push(ch);
                         }
                     }
                     unmod.push(c);
                     self.composed = unmod.clone();
-                    self.raw = unmod.clone();
-                    return Some(TelexAction::Replace {
-                        backspaces: old_len,
-                        new_text: unmod,
-                    });
+                    self.raw = unmod;
+                    return Some(make_minimal_replace(&old_composed, &self.composed));
                 }
             }
 
@@ -545,15 +552,10 @@ impl TelexBuffer {
                     let mut new_chars = chars.clone();
                     new_chars[idx] = hatted;
                     let new_composed: String = new_chars.into_iter().collect();
-                    self.composed = new_composed.clone();
-                    self.raw.push(c);
-                    return Some(TelexAction::Replace {
-                        backspaces: old_len,
-                        new_text: new_composed,
-                    });
+                    return Some(self.finish_vowel_modification(&old_composed, new_composed, c));
                 }
 
-                // Undo 'e' modification if 'ê' already exists
+                // Undo 'e' modification if 'ê' already exists (preserving case: "EE" + "E" -> "EE")
                 let has_e_hat = chars
                     .iter()
                     .any(|&ch| has_hat(ch) && to_base_vowel(ch).eq_ignore_ascii_case(&'e'));
@@ -562,18 +564,16 @@ impl TelexBuffer {
                     for &ch in &chars {
                         if has_hat(ch) && to_base_vowel(ch).eq_ignore_ascii_case(&'e') {
                             let tone = get_tone(ch);
-                            unmod.push(apply_tone('e', tone));
+                            let base_e = if ch.is_uppercase() { 'E' } else { 'e' };
+                            unmod.push(apply_tone(base_e, tone));
                         } else {
                             unmod.push(ch);
                         }
                     }
                     unmod.push(c);
                     self.composed = unmod.clone();
-                    self.raw = unmod.clone();
-                    return Some(TelexAction::Replace {
-                        backspaces: old_len,
-                        new_text: unmod,
-                    });
+                    self.raw = unmod;
+                    return Some(make_minimal_replace(&old_composed, &self.composed));
                 }
             }
 
@@ -587,12 +587,7 @@ impl TelexBuffer {
                         let mut new_chars = chars.clone();
                         new_chars[i] = apply_tone(o_hat, tone);
                         let new_composed: String = new_chars.into_iter().collect();
-                        self.composed = new_composed.clone();
-                        self.raw.push(c);
-                        return Some(TelexAction::Replace {
-                            backspaces: old_len,
-                            new_text: new_composed,
-                        });
+                        return Some(self.finish_vowel_modification(&old_composed, new_composed, c));
                     }
                 }
 
@@ -605,15 +600,10 @@ impl TelexBuffer {
                     let mut new_chars = chars.clone();
                     new_chars[idx] = hatted;
                     let new_composed: String = new_chars.into_iter().collect();
-                    self.composed = new_composed.clone();
-                    self.raw.push(c);
-                    return Some(TelexAction::Replace {
-                        backspaces: old_len,
-                        new_text: new_composed,
-                    });
+                    return Some(self.finish_vowel_modification(&old_composed, new_composed, c));
                 }
 
-                // 3. Undo 'o' modification if 'ô' already exists (e.g., "không" + "o" -> "khongo")
+                // 3. Undo 'o' modification if 'ô' already exists (e.g., "không" + "o" -> "khongo", "OO" + "O" -> "OO")
                 let has_o_hat = chars
                     .iter()
                     .any(|&ch| has_hat(ch) && to_base_vowel(ch).eq_ignore_ascii_case(&'o'));
@@ -622,18 +612,16 @@ impl TelexBuffer {
                     for &ch in &chars {
                         if has_hat(ch) && to_base_vowel(ch).eq_ignore_ascii_case(&'o') {
                             let tone = get_tone(ch);
-                            unmod.push(apply_tone('o', tone));
+                            let base_o = if ch.is_uppercase() { 'O' } else { 'o' };
+                            unmod.push(apply_tone(base_o, tone));
                         } else {
                             unmod.push(ch);
                         }
                     }
                     unmod.push(c);
                     self.composed = unmod.clone();
-                    self.raw = unmod.clone();
-                    return Some(TelexAction::Replace {
-                        backspaces: old_len,
-                        new_text: unmod,
-                    });
+                    self.raw = unmod;
+                    return Some(make_minimal_replace(&old_composed, &self.composed));
                 }
             }
 
@@ -644,15 +632,24 @@ impl TelexBuffer {
                 let lower_first = first.to_ascii_lowercase();
 
                 if lower_first == 'd' {
+                    if chars.len() > 1 {
+                        if is_programming_or_english(&self.composed)
+                            || has_invalid_trailing_cluster(&self.composed)
+                        {
+                            return None;
+                        }
+                        let vc = crate::syllable::extract_vowel_cluster(&self.composed);
+                        if !vc.is_empty() && !crate::syllable::is_valid_vietnamese_vowel_cluster(&vc)
+                        {
+                            return None;
+                        }
+                    }
                     let mut new_chars = chars.clone();
                     new_chars[0] = if is_first_upper { 'Đ' } else { 'đ' };
                     let new_composed: String = new_chars.into_iter().collect();
-                    self.composed = new_composed.clone();
+                    self.composed = new_composed;
                     self.raw.push(c);
-                    return Some(TelexAction::Replace {
-                        backspaces: old_len,
-                        new_text: new_composed,
-                    });
+                    return Some(make_minimal_replace(&old_composed, &self.composed));
                 } else if first == 'đ' || first == 'Đ' {
                     // Undo 'đ' -> 'dd'
                     let mut unmod = String::new();
@@ -662,11 +659,8 @@ impl TelexBuffer {
                         unmod.push(ch);
                     }
                     self.composed = unmod.clone();
-                    self.raw = unmod.clone();
-                    return Some(TelexAction::Replace {
-                        backspaces: old_len,
-                        new_text: unmod,
-                    });
+                    self.raw = unmod;
+                    return Some(make_minimal_replace(&old_composed, &self.composed));
                 }
             }
 
@@ -691,6 +685,12 @@ impl TelexBuffer {
             return None;
         }
 
+        let mut candidate_raw = self.raw.clone();
+        candidate_raw.push(original_char);
+        if is_exact_code_keyword(&candidate_raw) {
+            return None;
+        }
+
         // Do not apply tone if word is English/programming or ends with invalid trailing clusters
         if is_programming_or_english(&self.composed) || has_invalid_trailing_cluster(&self.composed)
         {
@@ -703,7 +703,7 @@ impl TelexBuffer {
             return None;
         }
 
-        let old_len = self.composed.chars().count();
+        let old_composed = self.composed.clone();
 
         // If the same tone is pressed again -> undo tone and append the raw key (e.g. "má" + "s" -> "mas")
         if self.current_tone == new_tone {
@@ -713,13 +713,10 @@ impl TelexBuffer {
             }
             unaccented.push(original_char);
             self.composed = unaccented.clone();
-            self.raw = unaccented.clone();
+            self.raw = unaccented;
             self.current_tone = Tone::None;
 
-            return Some(TelexAction::Replace {
-                backspaces: old_len,
-                new_text: unaccented,
-            });
+            return Some(make_minimal_replace(&old_composed, &self.composed));
         }
 
         // Find standard tone target vowel index
@@ -739,12 +736,9 @@ impl TelexBuffer {
             let new_composed: String = new_chars.into_iter().collect();
             self.current_tone = new_tone;
             self.raw.push(original_char);
-            self.composed = new_composed.clone();
+            self.composed = new_composed;
 
-            return Some(TelexAction::Replace {
-                backspaces: old_len,
-                new_text: new_composed,
-            });
+            return Some(make_minimal_replace(&old_composed, &self.composed));
         }
 
         None
@@ -756,7 +750,7 @@ impl TelexBuffer {
             return None;
         }
 
-        let old_len = self.composed.chars().count();
+        let old_composed = self.composed.clone();
         let mut new_composed = String::new();
         for ch in self.composed.chars() {
             new_composed.push(remove_tone(ch));
@@ -765,11 +759,8 @@ impl TelexBuffer {
         if new_composed != self.composed {
             self.current_tone = Tone::None;
             self.composed = new_composed.clone();
-            self.raw = new_composed.clone();
-            return Some(TelexAction::Replace {
-                backspaces: old_len,
-                new_text: new_composed,
-            });
+            self.raw = new_composed;
+            return Some(make_minimal_replace(&old_composed, &self.composed));
         }
 
         None
@@ -872,6 +863,37 @@ pub fn find_tone_target_index_for_chars(chars: &[char]) -> Option<usize> {
     Some(vowels[0].0)
 }
 
+/// Normalizes intermediate "ưo" into "ươ" when followed by a valid Vietnamese ending consonant or semivowel
+/// (e.g. "tuwongf" -> "tường", "nuwocs" -> "nước", "nguwoif" -> "người").
+pub fn normalize_uo_horn_str(composed: &str) -> Option<String> {
+    let chars: Vec<char> = composed.chars().collect();
+    if chars.len() < 3 {
+        return None;
+    }
+    for i in 0..chars.len().saturating_sub(2) {
+        if to_base_vowel(chars[i]).eq_ignore_ascii_case(&'u')
+            && has_horn(chars[i])
+            && to_base_vowel(chars[i + 1]).eq_ignore_ascii_case(&'o')
+            && !has_horn(chars[i + 1])
+            && !has_hat(chars[i + 1])
+        {
+            let next_base = to_base_vowel(chars[i + 2]).to_ascii_lowercase();
+            if matches!(next_base, 'c' | 'm' | 'n' | 'p' | 't' | 'i' | 'u') {
+                let mut new_chars = chars.clone();
+                let tone_o = get_tone(chars[i + 1]);
+                let o_horn = if chars[i + 1].is_uppercase() {
+                    'Ơ'
+                } else {
+                    'ơ'
+                };
+                new_chars[i + 1] = apply_tone(o_horn, tone_o);
+                return Some(new_chars.into_iter().collect());
+            }
+        }
+    }
+    None
+}
+
 /// Rebalances the tone position of a composed word if necessary (e.g. "tòa" + 'n' -> "toàn", "hóa" + 'c' -> "hoác")
 pub fn rebalance_tone_str(composed: &str, current_tone: Tone) -> Option<String> {
     if current_tone == Tone::None || composed.is_empty() {
@@ -938,6 +960,22 @@ fn is_exact_code_keyword(word: &str) -> bool {
             | "commit"
             | "cargo"
             | "error"
+            | "user"
+            | "users"
+            | "uses"
+            | "used"
+            | "sure"
+            | "sort"
+            | "term"
+            | "text"
+            | "this"
+            | "turn"
+            | "defined"
+            | "dead"
+            | "deed"
+            | "died"
+            | "does"
+            | "down"
     )
 }
 
