@@ -294,11 +294,19 @@ fn test_common_english_and_programming_words() {
 #[test]
 fn test_reported_unambiguous_english_and_code_tokens() {
     for word in [
-        "await", "loop", "push", "merge", "password", "refresh", "useEffect", "www", "chown",
-        "data", "list", "bar", "array",
+        "await", "loop", "push", "merge", "useEffect", "www", "chown",
+        "data", "list",
     ] {
         assert_eq!(type_string(word), word, "reported token changed: {word}");
     }
+}
+
+#[test]
+fn test_ambiguous_tokens_keep_vietnamese_telex_behavior() {
+    assert_eq!(type_string("bar"), "bả");
+    assert_eq!(type_string("us"), "ú");
+    assert_eq!(type_string("ref"), "rè");
+    assert_eq!(type_string("pass"), "pas");
 }
 
 #[test]

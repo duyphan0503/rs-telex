@@ -1,19 +1,8 @@
-use std::sync::mpsc::{self, Sender};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-
 use crate::ibus::types::*;
 use crate::telex::{TelexAction, TelexBuffer, make_minimal_replace};
 use crate::unicode::Tone;
 use zbus::object_server::SignalEmitter;
 use zbus::{Result, interface};
-
-struct QueuedEffect {
-    emitter: SignalEmitter<'static>,
-    effect: EngineEffect,
-    generation: u64,
-}
 
 fn is_modifier_key(keyval: u32) -> bool {
     matches!(
@@ -49,7 +38,6 @@ pub enum EngineEffect {
     HidePreeditText,
     DeleteSurroundingText { offset: i32, nchars: u32 },
     ForwardKeyEvent { keyval: u32, keycode: u32, state: u32 },
-    DelayedCommitText { text: String, delay_ms: u64 },
 }
 
 pub struct IBusEngineService {
@@ -66,9 +54,6 @@ pub struct IBusEngineService {
     pub surrounding_valid: bool,
     pub ctrl_shift_armed: bool,
     pub url_mode: bool,
-    pub backspace_delay_ms: u64,
-    effect_generation: Arc<AtomicU64>,
-    effect_tx: Sender<QueuedEffect>,
 }
 
 impl Default for IBusEngineService {
@@ -95,46 +80,6 @@ impl IBusEngineService {
             _ => CommitStrategy::Auto,
         };
 
-        let backspace_delay_ms = std::env::var("RS_TELEX_BACKSPACE_DELAY_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(6);
-
-        let (effect_tx, effect_rx) = mpsc::channel::<QueuedEffect>();
-        let effect_generation = Arc::new(AtomicU64::new(0));
-        let worker_generation = Arc::clone(&effect_generation);
-        std::thread::spawn(move || {
-            while let Ok(item) = effect_rx.recv() {
-                if worker_generation.load(Ordering::Acquire) != item.generation {
-                    continue;
-                }
-                match item.effect {
-                    EngineEffect::ForwardKeyEvent {
-                        keyval,
-                        keycode,
-                        state,
-                    } => {
-                        let _ = zbus::block_on(async {
-                            Self::forward_key_event(&item.emitter, keyval, keycode, state).await
-                        });
-                    }
-                    EngineEffect::DelayedCommitText { text, delay_ms } => {
-                        if delay_ms > 0 {
-                            std::thread::sleep(Duration::from_millis(delay_ms));
-                        }
-                        if worker_generation.load(Ordering::Acquire) != item.generation {
-                            continue;
-                        }
-                        let text_val = make_ibus_text(&text);
-                        let _ = zbus::block_on(async {
-                            Self::commit_text(&item.emitter, text_val).await
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        });
-
         Self {
             buffer: TelexBuffer::new(),
             caps: 0,
@@ -149,9 +94,6 @@ impl IBusEngineService {
             surrounding_valid: false,
             ctrl_shift_armed: false,
             url_mode: false,
-            backspace_delay_ms,
-            effect_generation,
-            effect_tx,
         }
     }
 
@@ -159,16 +101,13 @@ impl IBusEngineService {
         self.buffer.reset();
         self.undo_history = None;
         self.ctrl_shift_armed = false;
+        self.url_mode = false;
     }
 
     pub fn reset_context(&mut self) {
         self.reset_state();
         self.temporary_english = false;
         self.url_mode = false;
-    }
-
-    fn cancel_pending_effects(&self) {
-        self.effect_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Returns true only if the focused client is a pure terminal emulator or legacy XIM client
@@ -218,31 +157,8 @@ impl IBusEngineService {
             return false;
         }
 
-        // When the client has supplied a snapshot, only delete from a collapsed cursor whose
-        // preceding text still matches the engine's last composed word. A stale/moved cursor
-        // must never cause us to delete unrelated surrounding text.
-        if self.surrounding_valid {
-            let chars: Vec<char> = self.surrounding_text.chars().collect();
-            let cursor = self.surrounding_cursor as usize;
-            let expected: Vec<char> = prev_composed
-                .chars()
-                .rev()
-                .take(backspaces)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            if cursor > chars.len()
-                || self.surrounding_anchor != self.surrounding_cursor
-                || backspaces > cursor
-                || expected.len() != backspaces
-                || !chars[cursor - backspaces..cursor]
-                    .iter()
-                    .copied()
-                    .eq(expected)
-            {
-                return false;
-            }
+        if self.surrounding_valid && !self.surrounding_suffix_matches(prev_composed, backspaces) {
+            return false;
         }
 
         match self.commit_strategy {
@@ -250,6 +166,33 @@ impl IBusEngineService {
             CommitStrategy::SurroundingText => true,
             CommitStrategy::Auto => !self.is_terminal_client(),
         }
+    }
+
+    fn surrounding_suffix_matches(&self, prev_composed: &str, backspaces: usize) -> bool {
+        let chars: Vec<char> = self.surrounding_text.chars().collect();
+        let cursor = self.surrounding_cursor as usize;
+        let expected: Vec<char> = prev_composed
+            .chars()
+            .rev()
+            .take(backspaces)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        cursor <= chars.len()
+            && self.surrounding_anchor == self.surrounding_cursor
+            && backspaces <= cursor
+            && expected.len() == backspaces
+            && chars[cursor - backspaces..cursor]
+                .iter()
+                .copied()
+                .eq(expected)
+    }
+
+    fn has_mismatched_surrounding_snapshot(&self, prev_composed: &str, backspaces: usize) -> bool {
+        self.surrounding_valid
+            && (self.caps & IBUS_CAP_SURROUNDING_TEXT) != 0
+            && !self.surrounding_suffix_matches(prev_composed, backspaces)
     }
 
     /// Returns true only when `CommitStrategy::Preedit` is explicitly requested.
@@ -275,12 +218,15 @@ impl IBusEngineService {
         backspaces: usize,
         new_text: &str,
         effects: &mut Vec<EngineEffect>,
-    ) {
+    ) -> bool {
+        if backspaces > 0 && self.has_mismatched_surrounding_snapshot(prev_composed, backspaces) {
+            return false;
+        }
         if backspaces == 0 {
             if !new_text.is_empty() {
                 effects.push(EngineEffect::CommitText(new_text.to_string()));
             }
-            return;
+            return true;
         }
 
         if self.can_use_surrounding_text(prev_composed, backspaces) {
@@ -289,6 +235,7 @@ impl IBusEngineService {
                 offset,
                 nchars: backspaces as u32,
             });
+            self.update_surrounding_shadow(backspaces, new_text);
             if !new_text.is_empty() {
                 effects.push(EngineEffect::CommitText(new_text.to_string()));
             }
@@ -307,13 +254,26 @@ impl IBusEngineService {
             }
 
             if !new_text.is_empty() {
-                let delay_ms = (self.backspace_delay_ms + (backspaces as u64) * 2).min(15);
-                effects.push(EngineEffect::DelayedCommitText {
-                    text: new_text.to_string(),
-                    delay_ms,
-                });
+                effects.push(EngineEffect::CommitText(new_text.to_string()));
             }
         }
+        true
+    }
+
+    fn update_surrounding_shadow(&mut self, backspaces: usize, new_text: &str) {
+        if !self.surrounding_valid {
+            return;
+        }
+        let mut chars: Vec<char> = self.surrounding_text.chars().collect();
+        let cursor = self.surrounding_cursor as usize;
+        if cursor > chars.len() || backspaces > cursor {
+            self.surrounding_valid = false;
+            return;
+        }
+        chars.splice(cursor - backspaces..cursor, new_text.chars());
+        self.surrounding_text = chars.into_iter().collect();
+        self.surrounding_cursor = (cursor - backspaces + new_text.chars().count()) as u32;
+        self.surrounding_anchor = self.surrounding_cursor;
     }
 
     /// Pure state-machine handler for key events, returning `(consumed, effects)`.
@@ -460,7 +420,10 @@ impl IBusEngineService {
                     new_text,
                 } = make_minimal_replace(&prev_composed, &raw_restored)
                 {
-                    self.plan_replace(&prev_composed, backspaces, &new_text, &mut effects);
+                    if !self.plan_replace(&prev_composed, backspaces, &new_text, &mut effects) {
+                        self.reset_state();
+                        return (false, effects);
+                    }
                     self.buffer.composed = raw_restored;
                     self.buffer.current_tone = Tone::None;
                     self.buffer.is_english = true;
@@ -568,7 +531,10 @@ impl IBusEngineService {
         // 13. Process character with TelexBuffer
         let prev_composed = self.buffer.composed.clone();
         let action = self.buffer.process_char(ch);
-        if self.buffer.composed.eq_ignore_ascii_case("www") {
+        if ["www", "http", "https", "url"]
+            .iter()
+            .any(|token| self.buffer.composed.eq_ignore_ascii_case(token))
+        {
             self.url_mode = true;
         }
         if self.use_preedit() {
@@ -613,7 +579,10 @@ impl IBusEngineService {
                     return (false, effects);
                 }
 
-                self.plan_replace(&prev_composed, backspaces, &new_text, &mut effects);
+                if !self.plan_replace(&prev_composed, backspaces, &new_text, &mut effects) {
+                    self.reset_state();
+                    return (false, effects);
+                }
 
                 self.undo_history = Some((
                     self.buffer.composed.chars().count(),
@@ -655,24 +624,7 @@ impl IBusEngineService {
                     keycode,
                     state,
                 } => {
-                    let _ = self.effect_tx.send(QueuedEffect {
-                        emitter: emitter.to_owned(),
-                        effect: EngineEffect::ForwardKeyEvent {
-                            keyval,
-                            keycode,
-                            state,
-                        },
-                        generation: self.effect_generation.load(Ordering::Acquire),
-                    });
-                }
-                EngineEffect::DelayedCommitText { text, delay_ms } => {
-                    // Enqueue onto the single FIFO worker so key N's BackSpace + CommitText
-                    // always completes before key N+1's BackSpace begins.
-                    let _ = self.effect_tx.send(QueuedEffect {
-                        emitter: emitter.to_owned(),
-                        effect: EngineEffect::DelayedCommitText { text, delay_ms },
-                        generation: self.effect_generation.load(Ordering::Acquire),
-                    });
+                    let _ = Self::forward_key_event(emitter, keyval, keycode, state).await;
                 }
             }
         }
@@ -730,7 +682,6 @@ impl IBusEngineService {
     }
 
     async fn focus_in(&mut self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
-        self.cancel_pending_effects();
         super::log::log_info("focus_in");
         self.client_name.clear();
         self.reset_context();
@@ -747,7 +698,6 @@ impl IBusEngineService {
         object_path: &str,
         client: &str,
     ) {
-        self.cancel_pending_effects();
         super::log::log_info(&format!(
             "focus_in_id: object_path='{}', client='{}'",
             object_path, client
@@ -762,7 +712,6 @@ impl IBusEngineService {
     }
 
     async fn focus_out(&mut self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) {
-        self.cancel_pending_effects();
         super::log::log_info("focus_out");
         self.reset_context();
         self.surrounding_valid = false;
@@ -774,7 +723,6 @@ impl IBusEngineService {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         object_path: &str,
     ) {
-        self.cancel_pending_effects();
         super::log::log_info(&format!("focus_out_id: object_path='{}'", object_path));
         self.reset_context();
         self.surrounding_valid = false;

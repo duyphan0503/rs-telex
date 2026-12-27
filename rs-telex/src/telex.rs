@@ -121,17 +121,6 @@ impl TelexBuffer {
         }
 
         if self.is_english {
-            if self.raw.eq_ignore_ascii_case("ara") && c.eq_ignore_ascii_case(&'y') {
-                let old_composed = self.composed.clone();
-                let restored = if self.raw.starts_with('A') {
-                    "Array".to_string()
-                } else {
-                    "array".to_string()
-                };
-                self.raw = restored.clone();
-                self.composed = restored.clone();
-                return make_minimal_replace(&old_composed, &restored);
-            }
             self.raw.push(c);
             self.composed.push(c);
             return TelexAction::PassThrough(c);
@@ -152,31 +141,12 @@ impl TelexBuffer {
             self.is_english = true;
             return make_minimal_replace(&old_composed, &self.composed);
         }
-        if raw_candidate.eq_ignore_ascii_case("aray") {
-            let old_composed = self.composed.clone();
-            let mut chars = raw_candidate.chars();
-            let first = chars.next().unwrap_or('a');
-            let second = chars.next().unwrap_or('r');
-            let restored: String = [first, second, second].into_iter().chain(chars).collect();
-            self.raw = restored.clone();
-            self.composed = restored.clone();
-            self.is_english = true;
-            return make_minimal_replace(&old_composed, &restored);
-        }
         if is_exact_code_keyword(&raw_candidate) {
             let old_composed = self.composed.clone();
             self.raw = raw_candidate.clone();
             self.composed = raw_candidate;
             self.is_english = true;
             return make_minimal_replace(&old_composed, &self.composed);
-        }
-        if raw_candidate.eq_ignore_ascii_case("pass")
-            || raw_candidate.eq_ignore_ascii_case("ref")
-            || raw_candidate.eq_ignore_ascii_case("us")
-        {
-            self.raw.push(c);
-            self.composed.push(c);
-            return TelexAction::PassThrough(c);
         }
         if raw_candidate.len() >= 3 && "useeffect".starts_with(&raw_candidate.to_ascii_lowercase()) {
             self.raw.push(c);
@@ -1091,8 +1061,9 @@ fn is_exact_code_keyword(word: &str) -> bool {
             | "chown"
             | "data"
             | "list"
-            | "array"
-            | "bar"
+            | "http"
+            | "https"
+            | "url"
             | "useeffect"
             | "term"
             | "text"

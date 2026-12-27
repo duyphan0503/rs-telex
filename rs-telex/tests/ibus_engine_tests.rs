@@ -29,7 +29,7 @@ fn apply_effects(screen: &mut String, effects: Vec<EngineEffect>) {
                     screen.pop();
                 }
             }
-            EngineEffect::CommitText(text) | EngineEffect::DelayedCommitText { text, .. } => {
+            EngineEffect::CommitText(text) => {
                 screen.push_str(&text);
             }
             EngineEffect::UpdatePreeditText(_) | EngineEffect::HidePreeditText => {}
@@ -352,7 +352,7 @@ fn test_physical_backspace_is_not_swallowed_after_forward_key_replacement() {
     assert!(consumed);
     assert!(effects.iter().any(|e| matches!(
         e,
-        EngineEffect::DelayedCommitText { text, .. } if text == "ào"
+        EngineEffect::CommitText(text) if text == "ào"
     )));
 
     let (consumed, _) = engine.handle_key_event(IBUS_KEY_BACKSPACE, 0, 0);
@@ -425,8 +425,66 @@ fn test_punctuation_and_snake_case_word_boundaries() {
     assert_eq!(out2, "my_var_name");
 
     let mut url_engine = new_surrounding_engine();
-    let url = simulate_typing(&mut url_engine, "www.example.com");
-    assert_eq!(url, "www.example.com");
+    let url = simulate_typing(&mut url_engine, "www.example.com xin chaof");
+    assert_eq!(url, "www.example.com xin chào");
+
+    let mut scheme_engine = new_surrounding_engine();
+    let scheme = simulate_typing(&mut scheme_engine, "https://example.com/path?var=foo xin chaof");
+    assert_eq!(scheme, "https://example.com/path?var=foo xin chào");
+}
+
+#[test]
+fn test_stale_surrounding_snapshot_passes_through_current_key_without_deleting_sentinel() {
+    let mut engine = new_surrounding_engine();
+    let mut screen = simulate_typing(&mut engine, "lo");
+    assert_eq!(screen, "lo");
+    screen.push('!');
+    engine.surrounding_text = "lo!".to_string();
+    engine.surrounding_cursor = 3;
+    engine.surrounding_anchor = 3;
+    engine.surrounding_valid = true;
+
+    let (consumed, effects) = engine.handle_key_event('o' as u32, 0, 0);
+    assert!(!consumed);
+    assert!(effects.is_empty());
+    screen.push('o');
+    assert_eq!(screen, "lo!o");
+    assert!(engine.buffer.is_empty());
+}
+
+#[test]
+fn test_temporary_english_preserves_ambiguous_code_tokens_and_case() {
+    let mut engine = new_surrounding_engine();
+    for token in [
+        "var", "char", "ARRAY", "aRrAy", "aray", "ARRAYS", "error", "UTF-8", "pass",
+    ] {
+        let (consumed, _) = engine.handle_key_event(IBUS_KEY_ESCAPE, 0, 0);
+        assert!(!consumed);
+        assert!(engine.temporary_english);
+        let output = simulate_typing(&mut engine, &format!("{token} "));
+        assert_eq!(output, format!("{token} "), "code token changed: {token}");
+        assert!(!engine.temporary_english);
+    }
+}
+
+#[test]
+fn test_surrounding_shadow_tracks_own_replacements_until_client_snapshot_arrives() {
+    let mut engine = new_surrounding_engine();
+    engine.surrounding_text = "muc".to_string();
+    engine.surrounding_cursor = 3;
+    engine.surrounding_anchor = 3;
+    engine.surrounding_valid = true;
+    let mut screen = simulate_typing(&mut engine, "muc");
+
+    let (consumed_w, effects_w) = engine.handle_key_event('w' as u32, 0, 0);
+    assert!(consumed_w);
+    apply_effects(&mut screen, effects_w);
+    assert_eq!(engine.surrounding_text, "mưc");
+
+    let (consumed_j, effects_j) = engine.handle_key_event('j' as u32, 0, 0);
+    assert!(consumed_j);
+    apply_effects(&mut screen, effects_j);
+    assert_eq!(screen, "mực");
 }
 
 #[test]
@@ -449,7 +507,7 @@ fn test_explicit_preedit_mode_prevents_looix_duplication() {
                 EngineEffect::CommitText(t) => committed.push_str(&t),
                 EngineEffect::ForwardKeyEvent { .. }
                 | EngineEffect::DeleteSurroundingText { .. }
-                | EngineEffect::DelayedCommitText { .. } => {
+                => {
                     panic!("explicit preedit mode must not emit backspace/surrounding effects");
                 }
             }
@@ -552,7 +610,7 @@ fn simulate_preedit(engine: &mut IBusEngineService, input: &str) -> (String, Str
                 EngineEffect::CommitText(t) => committed.push_str(&t),
                 EngineEffect::DeleteSurroundingText { .. }
                 | EngineEffect::ForwardKeyEvent { .. }
-                | EngineEffect::DelayedCommitText { .. } => {
+                => {
                     panic!("unexpected non-preedit effect in preedit mode");
                 }
             }
