@@ -184,6 +184,7 @@ pub fn is_programming_or_english(word: &str) -> bool {
     if matches!(
         lower.as_str(),
         "async"
+            | "await"
             | "struct"
             | "const"
             | "from"
@@ -243,6 +244,10 @@ pub fn is_programming_or_english(word: &str) -> bool {
             | "used"
             | "sure"
             | "sort"
+            | "part"
+            | "port"
+            | "next"
+            | "exit"
             | "term"
             | "text"
             | "this"
@@ -307,7 +312,7 @@ pub fn has_invalid_trailing_cluster(word: &str) -> bool {
             // Single consonants that NEVER end a Vietnamese syllable:
             if matches!(
                 single,
-                'b' | 'd' | 'đ' | 'Đ' | 'f' | 'j' | 'k' | 'l' | 'r' | 's' | 'v' | 'w' | 'x' | 'z'
+                'b' | 'd' | 'đ' | 'Đ' | 'f' | 'g' | 'h' | 'j' | 'k' | 'l' | 'r' | 's' | 'v' | 'w' | 'x' | 'z'
             ) {
                 return true;
             }

@@ -2,6 +2,12 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=wrapper.h");
 
+    // The crate provides its required IBus constants in Rust. Native headers are only
+    // needed when the optional bindgen feature is enabled.
+    if std::env::var_os("CARGO_FEATURE_BINDGEN").is_none() {
+        return;
+    }
+
     if let Ok(library) = pkg_config::Config::new()
         .atleast_version("1.5.0")
         .probe("ibus-1.0")

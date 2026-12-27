@@ -65,11 +65,14 @@ impl TelexBuffer {
     }
 
     pub fn pop_char(&mut self) -> Option<char> {
-        self.raw.pop();
         let popped = self.composed.pop();
         if self.composed.is_empty() {
             self.reset();
         } else {
+            // Rebuild a valid Telex spelling from visible text. Truncating raw by one key is
+            // incorrect because several raw keys can compose to one visible character.
+            self.raw = composed_to_telex(&self.composed);
+            self.is_english = false;
             // Re-detect current tone
             self.current_tone = Tone::None;
             for c in self.composed.chars() {
@@ -118,8 +121,69 @@ impl TelexBuffer {
         }
 
         if self.is_english {
+            if self.raw.eq_ignore_ascii_case("ara") && c.eq_ignore_ascii_case(&'y') {
+                let old_composed = self.composed.clone();
+                let restored = if self.raw.starts_with('A') {
+                    "Array".to_string()
+                } else {
+                    "array".to_string()
+                };
+                self.raw = restored.clone();
+                self.composed = restored.clone();
+                return make_minimal_replace(&old_composed, &restored);
+            }
             self.raw.push(c);
             self.composed.push(c);
+            return TelexAction::PassThrough(c);
+        }
+
+        // Keep distinctive English/code tokens literal from the point where their spelling
+        // becomes recognizable. This prevents modifier keys inside words such as "password"
+        // and "loop" from being consumed before an end-of-word classifier can see them.
+        let mut raw_candidate = self.raw.clone();
+        raw_candidate.push(c);
+        if raw_candidate.eq_ignore_ascii_case("awa")
+            && self.raw.eq_ignore_ascii_case("aw")
+            && self.composed.eq_ignore_ascii_case("ă")
+        {
+            let old_composed = self.composed.clone();
+            self.raw = raw_candidate.clone();
+            self.composed = raw_candidate;
+            self.is_english = true;
+            return make_minimal_replace(&old_composed, &self.composed);
+        }
+        if raw_candidate.eq_ignore_ascii_case("aray") {
+            let old_composed = self.composed.clone();
+            let mut chars = raw_candidate.chars();
+            let first = chars.next().unwrap_or('a');
+            let second = chars.next().unwrap_or('r');
+            let restored: String = [first, second, second].into_iter().chain(chars).collect();
+            self.raw = restored.clone();
+            self.composed = restored.clone();
+            self.is_english = true;
+            return make_minimal_replace(&old_composed, &restored);
+        }
+        if is_exact_code_keyword(&raw_candidate) {
+            let old_composed = self.composed.clone();
+            self.raw = raw_candidate.clone();
+            self.composed = raw_candidate;
+            self.is_english = true;
+            return make_minimal_replace(&old_composed, &self.composed);
+        }
+        if raw_candidate.eq_ignore_ascii_case("pass")
+            || raw_candidate.eq_ignore_ascii_case("ref")
+            || raw_candidate.eq_ignore_ascii_case("us")
+        {
+            self.raw.push(c);
+            self.composed.push(c);
+            return TelexAction::PassThrough(c);
+        }
+        if raw_candidate.len() >= 3 && "useeffect".starts_with(&raw_candidate.to_ascii_lowercase()) {
+            self.raw.push(c);
+            self.composed.push(c);
+            if raw_candidate.eq_ignore_ascii_case("useeffect") {
+                self.is_english = true;
+            }
             return TelexAction::PassThrough(c);
         }
 
@@ -166,9 +230,11 @@ impl TelexBuffer {
                 return action;
             }
         } else {
-            // If no vowel yet and user types 'f' or 'x' after a non-empty valid consonant cluster (e.g. "chf", "nghx"), swallow it
+            // If no vowel yet and user types 'f' or 'x' after a non-empty valid consonant cluster (e.g. "chf", "nghx"), swallow it.
+            // Exception: repeated 'x' (e.g. "xx", "xxx", "XXX") is literal text, not a stray tone key.
             if matches!(lower, 'f' | 'x')
                 && !self.composed.is_empty()
+                && !(lower == 'x' && self.composed.eq_ignore_ascii_case("x"))
                 && is_valid_vietnamese_initial_cluster(&self.composed)
             {
                 return TelexAction::PassThrough('\0');
@@ -304,7 +370,7 @@ impl TelexBuffer {
                 if chars.len() == 1 && (chars[0] == 'w' || chars[0] == 'W') {
                     let u_char = if chars[0].is_uppercase() { 'Ư' } else { 'ư' };
                     self.composed = u_char.to_string();
-                    self.raw = self.composed.clone();
+                    self.raw.push(c);
                     return Some(make_minimal_replace(&old_composed, &self.composed));
                 }
 
@@ -479,9 +545,13 @@ impl TelexBuffer {
                     }
                 }
 
-                // Case 10: Undo 'w' modification (e.g. "tư" + "w" -> "tuw", "căn" + "w" -> "canw")
+                // Case 10: Undo 'w' modification (e.g. "tư" + "w" -> "tuw", "căn" + "w" -> "canw", "ww" -> "ư" + "w" -> "ww")
                 let has_any_w_mod = chars.iter().any(|&ch| has_horn(ch) || has_breve(ch));
                 if has_any_w_mod {
+                    if chars.len() == 1 && self.raw.eq_ignore_ascii_case("ww") {
+                        self.composed = self.raw.clone();
+                        return Some(make_minimal_replace(&old_composed, &self.composed));
+                    }
                     let mut unmod = String::new();
                     for &ch in &chars {
                         let tone = get_tone(ch);
@@ -592,7 +662,10 @@ impl TelexBuffer {
                 }
 
                 // 2. Find 'o' without hat/horn in current syllable -> 'ô' (e.g., "khong" + "o" -> "không", "loi" + "o" -> "lôi")
+                // Skip if 'o' is immediately followed by 'e' (e.g. "ngoe" + "o" -> "ngoeo" for "ngoèo", never "ngôe").
                 if let Some(idx) = find_vowel_target_in_current_syllable(&chars, 'o')
+                    && !(idx + 1 < chars.len()
+                        && to_base_vowel(chars[idx + 1]).eq_ignore_ascii_case(&'e'))
                     && !has_hat(chars[idx])
                     && !has_horn(chars[idx])
                     && let Some(hatted) = to_hat(chars[idx])
@@ -773,6 +846,39 @@ impl TelexBuffer {
     }
 }
 
+fn composed_to_telex(text: &str) -> String {
+    let mut raw = String::new();
+    let mut tone = Tone::None;
+    for ch in text.chars() {
+        let detected = get_tone(ch);
+        if detected != Tone::None {
+            tone = detected;
+        }
+        if ch == 'đ' || ch == 'Đ' {
+            raw.push(if ch.is_uppercase() { 'D' } else { 'd' });
+            raw.push(if ch.is_uppercase() { 'D' } else { 'd' });
+            continue;
+        }
+        let base = remove_tone(ch);
+        let letter = to_base_vowel(base);
+        raw.push(letter);
+        if has_hat(base) {
+            raw.push(letter);
+        } else if has_horn(base) || has_breve(base) {
+            raw.push(if letter.is_uppercase() { 'W' } else { 'w' });
+        }
+    }
+    raw.push(match tone {
+        Tone::Sac => 's',
+        Tone::Huyen => 'f',
+        Tone::Hoi => 'r',
+        Tone::Nga => 'x',
+        Tone::Nang => 'j',
+        Tone::None => return raw,
+    });
+    raw
+}
+
 /// Finds vowel position for any character slice using standard Vietnamese placement rules
 pub fn find_tone_target_index_for_chars(chars: &[char]) -> Option<usize> {
     let mut vowels: Vec<(usize, char)> = chars
@@ -793,10 +899,15 @@ pub fn find_tone_target_index_for_chars(chars: &[char]) -> Option<usize> {
 
     // Special handling for initial "qu" and "gi" clusters:
     // In "qu", 'u' acts as a semivowel consonant modifier (e.g. "quà", "quán", "quê", "quýt")
-    let lower_composed: String = chars.iter().map(|c| c.to_ascii_lowercase()).collect();
-    if lower_composed.starts_with("qu") && vowels.len() >= 2 && vowels[0].0 == 1 {
+    let starts_with_qu = chars.len() >= 2
+        && chars[0].eq_ignore_ascii_case(&'q')
+        && to_base_vowel(chars[1]).eq_ignore_ascii_case(&'u');
+    let starts_with_gi = chars.len() >= 2
+        && chars[0].eq_ignore_ascii_case(&'g')
+        && to_base_vowel(chars[1]).eq_ignore_ascii_case(&'i');
+    if starts_with_qu && vowels.len() >= 2 && vowels[0].0 == 1 {
         vowels.remove(0); // Ignore 'u' in "qu"
-    } else if lower_composed.starts_with("gi") && vowels.len() >= 2 && vowels[0].0 == 1 {
+    } else if starts_with_gi && vowels.len() >= 2 && vowels[0].0 == 1 {
         vowels.remove(0); // Ignore 'i' in "gi" when followed by another vowel
     }
 
@@ -921,6 +1032,7 @@ fn is_exact_code_keyword(word: &str) -> bool {
     matches!(
         lower.as_str(),
         "async"
+            | "await"
             | "struct"
             | "const"
             | "from"
@@ -966,6 +1078,22 @@ fn is_exact_code_keyword(word: &str) -> bool {
             | "used"
             | "sure"
             | "sort"
+            | "part"
+            | "port"
+            | "next"
+            | "exit"
+            | "loop"
+            | "push"
+            | "merge"
+            | "password"
+            | "refresh"
+            | "www"
+            | "chown"
+            | "data"
+            | "list"
+            | "array"
+            | "bar"
+            | "useeffect"
             | "term"
             | "text"
             | "this"

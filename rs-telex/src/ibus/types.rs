@@ -23,13 +23,30 @@ pub const IBUS_KEY_LEFT: u32 = 0xff51;
 pub const IBUS_KEY_UP: u32 = 0xff52;
 pub const IBUS_KEY_RIGHT: u32 = 0xff53;
 pub const IBUS_KEY_DOWN: u32 = 0xff54;
+pub const IBUS_KEY_ISO_LEFT_TAB: u32 = 0xfe20;
+pub const IBUS_KEY_KP_SPACE: u32 = 0xff80;
+pub const IBUS_KEY_KP_TAB: u32 = 0xff89;
+pub const IBUS_KEY_KP_ENTER: u32 = 0xff8d;
+pub const IBUS_KEY_KP_HOME: u32 = 0xff95;
+pub const IBUS_KEY_KP_DELETE: u32 = 0xff9f;
+pub const IBUS_KEY_KP_MULTIPLY: u32 = 0xffaa;
+pub const IBUS_KEY_KP_DECIMAL: u32 = 0xffae;
+pub const IBUS_KEY_KP_DIVIDE: u32 = 0xffaf;
+pub const IBUS_KEY_KP_0: u32 = 0xffb0;
+pub const IBUS_KEY_KP_9: u32 = 0xffb9;
+pub const IBUS_KEY_KP_EQUAL: u32 = 0xffbd;
 
 pub const IBUS_RELEASE_MASK: u32 = 1 << 30;
 pub const IBUS_SHIFT_MASK: u32 = 1 << 0;
 pub const IBUS_LOCK_MASK: u32 = 1 << 1;
 pub const IBUS_CONTROL_MASK: u32 = 1 << 2;
 pub const IBUS_MOD1_MASK: u32 = 1 << 3; // Alt
+pub const IBUS_MOD2_MASK: u32 = 1 << 4; // NumLock
+pub const IBUS_MOD4_MASK: u32 = 1 << 6; // Super/Meta on X11/Wayland
+pub const IBUS_FORWARD_MASK: u32 = 1 << 25;
+pub const IBUS_IGNORED_MASK: u32 = IBUS_FORWARD_MASK;
 pub const IBUS_SUPER_MASK: u32 = 1 << 26;
+pub const IBUS_META_MASK: u32 = 1 << 28;
 
 // Client Capabilities
 pub const IBUS_CAP_PREEDIT_TEXT: u32 = 1 << 0;
@@ -39,9 +56,11 @@ pub const IBUS_CAP_FOCUS: u32 = 1 << 3;
 pub const IBUS_CAP_PROPERTY: u32 = 1 << 4;
 pub const IBUS_CAP_SURROUNDING_TEXT: u32 = 1 << 5;
 
-// Preedit Underline Attributes
+// Preedit Underline Attributes & Mode
 pub const IBUS_ATTR_TYPE_UNDERLINE: u32 = 1;
 pub const IBUS_ATTR_UNDERLINE_NONE: u32 = 0;
+pub const IBUS_ENGINE_PREEDIT_CLEAR: u32 = 0;
+pub const IBUS_ENGINE_PREEDIT_COMMIT: u32 = 1;
 
 // Bus and Interface names
 pub const IBUS_SERVICE: &str = "org.freedesktop.IBus";
@@ -163,7 +182,7 @@ pub fn make_engine_desc() -> Value<'static> {
         .append_field(Value::from("rs-telex".to_string()))
         .append_field(Value::from(String::new()))
         .build()
-        .unwrap();
+        .expect("IBusEngineDesc structure has 19 fields");
     Value::from(desc)
 }
 
