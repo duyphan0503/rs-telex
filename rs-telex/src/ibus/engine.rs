@@ -1,8 +1,12 @@
+use std::time::Duration;
+
 use crate::ibus::types::*;
 use crate::telex::{TelexAction, TelexBuffer, make_minimal_replace};
 use crate::unicode::Tone;
 use zbus::object_server::SignalEmitter;
 use zbus::{Result, interface};
+
+const FORWARDED_BACKSPACE_SETTLE: Duration = Duration::from_millis(6);
 
 fn is_modifier_key(keyval: u32) -> bool {
     matches!(
@@ -595,9 +599,17 @@ impl IBusEngineService {
     }
 
     async fn dispatch_effects(&self, emitter: &SignalEmitter<'_>, effects: Vec<EngineEffect>) {
+        let mut forwarded_key_event = false;
         for effect in effects {
             match effect {
                 EngineEffect::CommitText(text) => {
+                    if forwarded_key_event {
+                        // ForwardKeyEvent is delivered to the client asynchronously. Keep this
+                        // key transaction open briefly so the client applies the deletes before
+                        // inserting their replacement; the next key event cannot overtake it.
+                        std::thread::sleep(FORWARDED_BACKSPACE_SETTLE);
+                        forwarded_key_event = false;
+                    }
                     let text_val = make_ibus_text(&text);
                     let _ = Self::commit_text(emitter, text_val).await;
                 }
@@ -625,6 +637,7 @@ impl IBusEngineService {
                     state,
                 } => {
                     let _ = Self::forward_key_event(emitter, keyval, keycode, state).await;
+                    forwarded_key_event = true;
                 }
             }
         }
